@@ -3386,3 +3386,133 @@ fn test_stats_snapshot_reports_the_callers_instant_throughout() -> Result<()> {
 
     Ok(())
 }
+
+/// A controlling agent with one local host candidate, a remote host candidate per given
+/// priority, and the remote credentials it needs to send a nomination.
+fn controlling_agent_with_remotes(
+    start: Instant,
+    remote_priorities: &[u32],
+) -> Result<(Agent, Vec<SocketAddr>)> {
+    let config = AgentConfig {
+        is_controlling: true,
+        ..Default::default()
+    };
+    let mut agent = Agent::new(start, Arc::new(config), test_crypto_provider())?;
+    agent.ufrag_pwd.remote_credentials = Some(Credentials {
+        ufrag: "remote_ufrag".to_string(),
+        pwd: "remote_pwd".to_string(),
+    });
+
+    let local = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "192.168.0.2".to_owned(),
+            port: 777,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    agent.add_local_candidate(local)?;
+
+    let mut remote_addrs = vec![];
+    for (i, priority) in remote_priorities.iter().enumerate() {
+        let port = 9000 + i as u16;
+        let remote = CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: "udp".to_owned(),
+                address: "192.168.0.3".to_owned(),
+                port,
+                component: 1,
+                priority: *priority,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()?;
+        agent.add_remote_candidate(remote)?;
+        remote_addrs.push(SocketAddr::from_str(&format!("192.168.0.3:{port}"))?);
+    }
+    assert_eq!(agent.candidate_pairs.len(), remote_priorities.len());
+    Ok((agent, remote_addrs))
+}
+
+/// Delivers a successful check of the pair (local 0, `remote_index`), as if it answered one of
+/// the agent's own binding requests.
+fn answer_check(agent: &mut Agent, now: Instant, remote_index: usize, remote_addr: SocketAddr) {
+    let transaction_id = TransactionId::new();
+    agent.pending_binding_requests.push(BindingRequest {
+        timestamp: now,
+        transaction_id,
+        destination: remote_addr,
+        is_use_candidate: false,
+    });
+    let mut msg = Message::new();
+    msg.build(&[Box::new(BINDING_SUCCESS), Box::new(transaction_id)])
+        .expect("a success response builds");
+    agent.handle_success_response(now, &msg, 0, remote_index, remote_addr);
+}
+
+fn sent_a_nomination(agent: &Agent) -> bool {
+    agent
+        .pending_binding_requests
+        .iter()
+        .any(|request| request.is_use_candidate)
+}
+
+/// The only pair has succeeded: no check still running can produce a better one, so the
+/// controlling agent nominates it on the spot rather than on its next check tick.
+#[test]
+fn a_valid_pair_nothing_outranks_is_nominated_at_once() -> Result<()> {
+    let start = Instant::now();
+    let (mut agent, remotes) = controlling_agent_with_remotes(start, &[1000])?;
+    let now = start + Duration::from_millis(1);
+
+    answer_check(&mut agent, now, 0, remotes[0]);
+
+    assert_eq!(agent.nominated_pair, agent.find_pair(0, 0));
+    assert!(
+        sent_a_nomination(&agent),
+        "the USE-CANDIDATE request is out"
+    );
+    agent.close()?;
+    Ok(())
+}
+
+/// Pairs that tie with the valid one cannot do better than it, so they are no reason to wait.
+#[test]
+fn a_valid_pair_is_nominated_at_once_when_the_rest_only_tie_with_it() -> Result<()> {
+    let start = Instant::now();
+    let (mut agent, remotes) = controlling_agent_with_remotes(start, &[1000, 1000])?;
+    let now = start + Duration::from_millis(1);
+
+    answer_check(&mut agent, now, 1, remotes[1]);
+
+    assert_eq!(agent.nominated_pair, agent.find_pair(0, 1));
+    agent.close()?;
+    Ok(())
+}
+
+/// A better pair is still being checked, so nominating the one that answered first could
+/// settle for less: the agent waits, as it always has, and nominates the better pair once that
+/// one succeeds.
+#[test]
+fn a_valid_pair_is_not_nominated_while_a_better_one_is_still_checked() -> Result<()> {
+    let start = Instant::now();
+    let (mut agent, remotes) = controlling_agent_with_remotes(start, &[1000, 2000])?;
+    let now = start + Duration::from_millis(1);
+
+    answer_check(&mut agent, now, 0, remotes[0]);
+    assert!(
+        agent.nominated_pair.is_none(),
+        "the better pair may still succeed"
+    );
+    assert!(!sent_a_nomination(&agent));
+
+    answer_check(&mut agent, now, 1, remotes[1]);
+    assert_eq!(agent.nominated_pair, agent.find_pair(0, 1));
+    assert!(sent_a_nomination(&agent));
+    agent.close()?;
+    Ok(())
+}

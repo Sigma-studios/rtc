@@ -80,6 +80,41 @@ impl Agent {
         now.saturating_duration_since(self.start_time) > min_wait
     }
 
+    /// Nominates the best valid pair, if both its candidates have waited long enough to be
+    /// nominated. Returns whether it did.
+    fn nominate_best_valid_pair(&mut self, now: Instant) -> bool {
+        let Some(pair_index) = self.get_best_valid_candidate_pair() else {
+            return false;
+        };
+        let p = self.candidate_pairs[pair_index];
+        if !(self.is_nominatable(now, p.local_index, true)
+            && self.is_nominatable(now, p.remote_index, false))
+        {
+            return false;
+        }
+        trace!(
+            "Nominatable pair found, nominating ({}, {})",
+            self.local_candidates[p.local_index], self.remote_candidates[p.remote_index],
+        );
+        self.candidate_pairs[pair_index].nominated = true;
+        self.nominated_pair = Some(pair_index);
+        self.nominate_pair(now);
+        true
+    }
+
+    /// Whether a pair that has not failed outranks the best valid pair, so that nominating now
+    /// could settle for less than waiting for that pair's checks. Equal priority is not better:
+    /// waiting for a pair that ties gains nothing.
+    fn a_better_pair_may_still_succeed(&self) -> bool {
+        let (Some(valid), Some(available)) = (
+            self.get_best_valid_candidate_pair(),
+            self.get_best_available_pair(),
+        ) else {
+            return true;
+        };
+        self.candidate_pairs[available].priority() > self.candidate_pairs[valid].priority()
+    }
+
     fn nominate_pair(&mut self, now: Instant) {
         let result = {
             let Some(remote_credentials) = &self.ufrag_pwd.remote_credentials else {
@@ -228,32 +263,8 @@ impl ControllingSelector for Agent {
             }
         } else if nominated_pair_is_some {
             self.nominate_pair(now);
-        } else {
-            let has_nominated_pair = if let Some(pair_index) = self.get_best_valid_candidate_pair()
-            {
-                let p = self.candidate_pairs[pair_index];
-                self.is_nominatable(now, p.local_index, true)
-                    && self.is_nominatable(now, p.remote_index, false)
-            } else {
-                false
-            };
-
-            if has_nominated_pair {
-                if let Some(pair_index) = self.get_best_valid_candidate_pair() {
-                    let p = &mut self.candidate_pairs[pair_index];
-                    trace!(
-                        "Nominatable pair found, nominating ({}, {})",
-                        self.local_candidates[p.local_index],
-                        self.remote_candidates[p.remote_index],
-                    );
-                    p.nominated = true;
-                    self.nominated_pair = Some(pair_index);
-                }
-
-                self.nominate_pair(now);
-            } else {
-                self.ping_all_candidates(now);
-            }
+        } else if !self.nominate_best_valid_pair(now) {
+            self.ping_all_candidates(now);
         }
     }
 
@@ -337,6 +348,14 @@ impl ControllingSelector for Agent {
                 );
                 if pending_request.is_use_candidate && selected_pair_is_none {
                     self.set_selected_pair(Some(now), Some(pair_index));
+                } else if selected_pair_is_none
+                    && self.nominated_pair.is_none()
+                    && !self.a_better_pair_may_still_succeed()
+                {
+                    // Nominating on the next check tick instead gains nothing here: no pair
+                    // still being checked outranks the best valid one, so the tick would pick
+                    // this same pair, up to a check interval later.
+                    self.nominate_best_valid_pair(now);
                 }
             } else {
                 // This shouldn't happen
