@@ -524,6 +524,12 @@ impl ControlledSelector for Agent {
                     self.remote_candidates[p.remote_index].addr(),
                     rtt.as_millis()
                 );
+
+                // The controlling agent nominated this pair before it was valid here; now it
+                // is, and the nomination takes effect (RFC 8445 Section 7.3.1.5).
+                if p.nominated && self.get_selected_pair().is_none() {
+                    self.set_selected_pair(Some(now), Some(pair_index));
+                }
             } else {
                 // This shouldn't happen
                 error!("Success response from invalid candidate pair");
@@ -574,6 +580,15 @@ impl ControlledSelector for Agent {
                     // MUST remove the candidate pair from the valid list, set the
                     // candidate pair state to Failed, and set the checklist state to
                     // Failed.
+                    //
+                    // The request is still answered: every valid Binding request is
+                    // (Section 7.3.1.4). Left unanswered, the controlling agent heard
+                    // nothing back for its nomination and repeated it only on its next
+                    // check tick, up to a check interval later. The nomination is
+                    // remembered on the pair, and the success response to the triggered
+                    // check selects it (`handle_success_response`).
+                    self.candidate_pairs[pair_index].nominated = true;
+                    self.send_binding_success(now, m, local_index, remote_index);
                     self.ping_candidate(now, local_index, remote_index);
                 }
             } else {

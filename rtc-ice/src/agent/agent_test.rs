@@ -3516,3 +3516,117 @@ fn a_valid_pair_is_not_nominated_while_a_better_one_is_still_checked() -> Result
     agent.close()?;
     Ok(())
 }
+
+/// A controlled agent with one local and one remote host candidate, and the remote credentials
+/// it needs to check the pair they make.
+fn controlled_agent_with_a_remote(start: Instant) -> Result<(Agent, SocketAddr)> {
+    let config = AgentConfig {
+        is_controlling: false,
+        ..Default::default()
+    };
+    let mut agent = Agent::new(start, Arc::new(config), test_crypto_provider())?;
+    agent.ufrag_pwd.remote_credentials = Some(Credentials {
+        ufrag: "remote_ufrag".to_string(),
+        pwd: "remote_pwd".to_string(),
+    });
+    let local = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "192.168.0.2".to_owned(),
+            port: 777,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    agent.add_local_candidate(local)?;
+    let remote = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "192.168.0.3".to_owned(),
+            port: 9000,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    agent.add_remote_candidate(remote)?;
+    Ok((agent, SocketAddr::from_str("192.168.0.3:9000")?))
+}
+
+/// Whether the agent has queued a success response to the request `transaction_id`.
+fn answered(agent: &Agent, transaction_id: TransactionId) -> bool {
+    agent.write_outs.iter().any(|out| {
+        let mut m = Message::new();
+        m.unmarshal_binary(&out.message).is_ok()
+            && m.typ == BINDING_SUCCESS
+            && m.transaction_id == transaction_id
+    })
+}
+
+/// A success response to the agent's latest check of the pair (local 0, remote 0).
+fn answer_latest_check(agent: &mut Agent, now: Instant, remote_addr: SocketAddr) {
+    let transaction_id = agent
+        .pending_binding_requests
+        .last()
+        .expect("the agent has a check in flight")
+        .transaction_id;
+    let mut msg = Message::new();
+    msg.build(&[Box::new(BINDING_SUCCESS), Box::new(transaction_id)])
+        .expect("a success response builds");
+    agent.handle_success_response(now, &msg, 0, 0, remote_addr);
+}
+
+/// RFC 8445 Section 7.3.1.5: a nomination that arrives before the controlled agent's own check
+/// of the pair has succeeded is answered at once, and takes effect when that check succeeds.
+/// Unanswered, the controlling agent repeated it only on its next check tick, 200 ms later.
+#[test]
+fn a_nomination_before_the_pair_is_valid_is_answered_and_selects_it_once_valid() -> Result<()> {
+    let start = Instant::now();
+    let (mut agent, remote_addr) = controlled_agent_with_a_remote(start)?;
+    let now = start + Duration::from_millis(1);
+
+    let transaction_id = TransactionId::new();
+    let mut nomination = Message::new();
+    nomination.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(transaction_id),
+        Box::new(UseCandidateAttr::new()),
+    ])?;
+    agent.handle_binding_request(now, &nomination, 0, 0);
+
+    assert!(
+        answered(&agent, transaction_id),
+        "the nomination is answered"
+    );
+    assert!(
+        agent.get_selected_pair().is_none(),
+        "the pair is not valid yet"
+    );
+    assert!(
+        !agent.pending_binding_requests.is_empty(),
+        "a triggered check is out"
+    );
+
+    answer_latest_check(&mut agent, now, remote_addr);
+    assert_eq!(agent.get_selected_pair(), agent.find_pair(0, 0));
+    agent.close()?;
+    Ok(())
+}
+
+/// Only a nominated pair is selected: a controlled agent's check succeeding is not enough.
+#[test]
+fn a_controlled_agent_does_not_select_a_valid_pair_nobody_nominated() -> Result<()> {
+    let start = Instant::now();
+    let (mut agent, remote_addr) = controlled_agent_with_a_remote(start)?;
+    let now = start + Duration::from_millis(1);
+
+    agent.ping_candidate(now, 0, 0);
+    answer_latest_check(&mut agent, now, remote_addr);
+
+    assert!(agent.get_selected_pair().is_none());
+    agent.close()?;
+    Ok(())
+}
