@@ -45,6 +45,25 @@ impl DtlsHandlerContext {
     }
 }
 
+/// Moves every datagram `dtls_endpoint` has ready into `write_outs`.
+///
+/// The endpoint only queues what it sends; nothing reaches the wire until it is taken out here.
+/// So every call that can make it send — `connect`, `read`, `write`, `handle_timeout`, `close` —
+/// is followed by this. One that is not leaves its datagrams waiting until a later call happens
+/// to drain them, which for a ClientHello is the next timeout.
+fn queue_transmits(
+    dtls_endpoint: &mut ::dtls::endpoint::Endpoint,
+    write_outs: &mut VecDeque<TaggedRTCMessageInternal>,
+) {
+    while let Some(transmit) = dtls_endpoint.poll_transmit() {
+        write_outs.push_back(TaggedRTCMessageInternal {
+            now: transmit.now,
+            transport: transmit.transport,
+            message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
+        });
+    }
+}
+
 /// DtlsHandler implements DTLS Protocol handling
 pub(crate) struct DtlsHandler<'a> {
     ctx: &'a mut DtlsHandlerContext,
@@ -74,13 +93,7 @@ impl<'a> DtlsHandler<'a> {
             return Ok(());
         };
         dtls_endpoint.close(now)?;
-        while let Some(transmit) = dtls_endpoint.poll_transmit() {
-            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                now: transmit.now,
-                transport: transmit.transport,
-                message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-            });
-        }
+        queue_transmits(dtls_endpoint, &mut self.ctx.write_outs);
         Ok(())
     }
 
@@ -276,13 +289,7 @@ impl<'a>
                 }
             }
 
-            while let Some(transmit) = dtls_endpoint.poll_transmit() {
-                self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                    now: transmit.now,
-                    transport: transmit.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-                });
-            }
+            queue_transmits(dtls_endpoint, &mut self.ctx.write_outs);
 
             if let Some((local_srtp_context, remote_srtp_context)) = srtp_contexts {
                 self.ctx
@@ -352,13 +359,7 @@ impl<'a>
                 .ok_or(Error::ErrDtlsTransportNotStarted)?;
 
             dtls_endpoint.write(msg.now, msg.transport.peer_addr, &dtls_message)?;
-            while let Some(transmit) = dtls_endpoint.poll_transmit() {
-                self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                    now: transmit.now,
-                    transport: transmit.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-                });
-            }
+            queue_transmits(dtls_endpoint, &mut self.ctx.write_outs);
         } else {
             // Bypass
             debug!("Bypass dtls write {:?}", msg.transport.peer_addr);
@@ -396,6 +397,9 @@ impl<'a>
                         dtls_handshake_config,
                         None,
                     )?;
+                    // The ClientHello is in the endpoint now, and has to be in `write_outs` to
+                    // go out at the next `poll_write`, rather than at the next timeout.
+                    queue_transmits(dtls_endpoint, &mut self.ctx.write_outs);
                 };
             }
         } else {
@@ -417,13 +421,7 @@ impl<'a>
         for remote in remotes {
             dtls_endpoint.handle_timeout(remote, now)?;
         }
-        while let Some(transmit) = dtls_endpoint.poll_transmit() {
-            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                now: transmit.now,
-                transport: transmit.transport,
-                message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-            });
-        }
+        queue_transmits(dtls_endpoint, &mut self.ctx.write_outs);
 
         Ok(())
     }
@@ -561,6 +559,64 @@ mod tests {
         let mut handler = DtlsHandler::new(&mut context, &mut stats);
 
         sansio::Protocol::handle_timeout(&mut handler, Instant::now()).unwrap();
+    }
+
+    // A DTLS client starts its handshake when ICE selects a pair, outside any read, write or
+    // timeout. Its ClientHello has to be ready at the next `poll_write`: left in the endpoint it
+    // went out only at the next timeout, which in a live connection is the next ICE check, so
+    // every connection took about 200 ms longer to come up than its round trips account for.
+    #[test]
+    fn a_client_sends_its_client_hello_as_soon_as_ice_selects_a_pair() {
+        let provider =
+            crypto::default_provider().expect("a built-in crypto provider is enabled for tests");
+        let mut transport = DtlsTransport::new(
+            crate::peer_connection::transport::dtls::RTCDtlsTransportConfig {
+                id: test_transport_id(TransportKind::Dtls),
+                ice_transport_id: test_transport_id(TransportKind::Ice),
+                certificates: vec![],
+                answering_dtls_role: Default::default(),
+                srtp_protection_profiles: vec![],
+                dtls_cipher_suites: vec![],
+                allow_insecure_verification_algorithm: false,
+                disable_certificate_fingerprint_verification: false,
+                replay_protection: Default::default(),
+                crypto_provider: provider,
+            },
+        )
+        .expect("transport");
+        // A remote server makes this end the client.
+        transport
+            .start(
+                crate::peer_connection::transport::ice::role::RTCIceRole::Controlling,
+                crate::peer_connection::transport::dtls::parameters::RTCDtlsParameters {
+                    role: RTCDtlsRole::Server,
+                    fingerprints: vec![],
+                },
+            )
+            .expect("start");
+        let mut context = DtlsHandlerContext::new(transport);
+        let mut stats = RTCStatsAccumulator::default();
+        let mut handler = DtlsHandler::new(&mut context, &mut stats);
+        assert!(
+            sansio::Protocol::poll_write(&mut handler).is_none(),
+            "nothing is sent before ICE has a pair"
+        );
+
+        sansio::Protocol::handle_event(
+            &mut handler,
+            TaggedRTCEventInternal {
+                now: Instant::now(),
+                event: RTCEventInternal::ICESelectedCandidatePairChange,
+            },
+        )
+        .unwrap();
+
+        let hello = sansio::Protocol::poll_write(&mut handler)
+            .expect("the ClientHello is ready without waiting for a timeout");
+        assert!(matches!(
+            hello.message,
+            RTCMessageInternal::Dtls(DTLSMessage::Raw(_))
+        ));
     }
 
     // The handshake path is the only writer of `remote_certificates`. A test that assigns the
